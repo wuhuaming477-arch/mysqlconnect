@@ -4,3 +4,7 @@ __pycache__/
 connections.json
 sql_history.json
 saved_sql/
+
+venv/
+build/
+dist/
