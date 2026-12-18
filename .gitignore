@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+
+connections.json
+sql_history.json
+saved_sql/
