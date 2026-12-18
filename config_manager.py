@@ -1,13 +1,20 @@
 import json
 import os
 import re
+import sys
 import uuid
 from datetime import datetime
 from typing import Dict, List
 
 import keyring
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if getattr(sys, "frozen", False):
+    # 打包成 .exe 後，指向 .exe 所在的真實資料夾
+    BASE_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    # 直接用 python 執行時，指向程式碼所在的資料夾
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
 CONFIG_FILE = os.path.join(BASE_DIR, "connections.json")
 SAVED_SQL_DIR = os.path.join(BASE_DIR, "saved_sql")
 HISTORY_FILE = os.path.join(BASE_DIR, "sql_history.json")
