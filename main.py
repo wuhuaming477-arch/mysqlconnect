@@ -1,19 +1,23 @@
 import json
+import os
 import re
 import sys
 from typing import Dict, List, Optional, Tuple
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QStringListModel, Qt
 from PyQt6.QtGui import (
     QAction,
     QColor,
     QFont,
+    QIcon,
     QKeySequence,
     QSyntaxHighlighter,
     QTextCharFormat,
+    QTextCursor,
 )
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
+    QCompleter,
     QDialog,
     QFileDialog,
     QHBoxLayout,
@@ -51,6 +55,26 @@ from query_worker import (
 )
 
 MAX_CELL_PREVIEW_LEN = 50  # 超過此長度才在表格內顯示 ... 按鈕
+
+SQL_KEYWORDS = [
+    "SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET",
+    "DELETE", "CREATE", "TABLE", "DROP", "ALTER", "DATABASE", "USE", "SHOW",
+    "TABLES", "DATABASES", "COLUMNS", "DESCRIBE", "DESC", "ASC", "ORDER", "BY",
+    "GROUP", "HAVING", "LIMIT", "OFFSET", "JOIN", "INNER", "LEFT", "RIGHT",
+    "OUTER", "ON", "AS", "AND", "OR", "NOT", "IN", "IS", "NULL", "LIKE",
+    "BETWEEN", "DISTINCT", "COUNT", "SUM", "AVG", "MIN", "MAX", "UNION", "ALL",
+    "INDEX", "PRIMARY", "KEY", "FOREIGN", "REFERENCES", "DEFAULT", "FULL",
+    "AUTO_INCREMENT", "ENGINE", "CHARSET", "COLLATE", "EXISTS", "IF", "CASE",
+    "WHEN", "THEN", "ELSE", "END", "TRUNCATE", "EXPLAIN", "RENAME", "TO",
+    "ORDER BY", "GROUP BY", "LEFT JOIN", "INNER JOIN", "IS NULL", "IS NOT NULL",
+]
+
+
+def resource_path(relative_path: str) -> str:
+    """相容 PyInstaller 打包後 (sys._MEIPASS) 與開發環境的資源路徑"""
+    if hasattr(sys, "_MEIPASS"):
+        return os.path.join(sys._MEIPASS, relative_path)
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), relative_path)
 
 
 def verify_dangerous_action(parent: QWidget, config: Dict, action_desc: str) -> bool:
@@ -116,7 +140,6 @@ class CellDetailDialog(QDialog):
         self.saved_value: Optional[str] = None
         self.is_json = False
         self.formatted_json: Optional[str] = None
-        self.is_showing_pretty = False
 
         stripped = full_text.strip()
         if (stripped.startswith("{") and stripped.endswith("}")) or (
@@ -147,7 +170,6 @@ class CellDetailDialog(QDialog):
         self.text_edit.setFont(QFont("Consolas", 10))
         if self.is_json and self.formatted_json is not None:
             self.text_edit.setPlainText(self.formatted_json)
-            self.is_showing_pretty = True
         else:
             self.text_edit.setPlainText(full_text)
         layout.addWidget(self.text_edit)
@@ -210,17 +232,7 @@ class SQLHighlighter(QSyntaxHighlighter):
         keyword_format = QTextCharFormat()
         keyword_format.setForeground(QColor("#005CC5"))
         keyword_format.setFontWeight(QFont.Weight.Bold)
-        keywords = [
-            "SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET",
-            "DELETE", "CREATE", "TABLE", "DROP", "ALTER", "DATABASE", "USE", "SHOW",
-            "TABLES", "DATABASES", "COLUMNS", "DESCRIBE", "DESC", "ASC", "ORDER", "BY",
-            "GROUP", "HAVING", "LIMIT", "OFFSET", "JOIN", "INNER", "LEFT", "RIGHT",
-            "OUTER", "ON", "AS", "AND", "OR", "NOT", "IN", "IS", "NULL", "LIKE",
-            "BETWEEN", "DISTINCT", "COUNT", "SUM", "AVG", "MIN", "MAX", "UNION", "ALL",
-            "INDEX", "PRIMARY", "KEY", "FOREIGN", "REFERENCES", "DEFAULT", "FULL",
-            "AUTO_INCREMENT", "ENGINE", "CHARSET", "COLLATE", "EXISTS", "IF", "CASE",
-            "WHEN", "THEN", "ELSE", "END", "TRUNCATE", "EXPLAIN", "RENAME", "TO",
-        ]
+        keywords = [kw for kw in SQL_KEYWORDS if " " not in kw]
         self.rules.append(
             (re.compile(r"\b(" + "|".join(keywords) + r")\b", re.IGNORECASE), keyword_format)
         )
@@ -248,6 +260,193 @@ class SQLHighlighter(QSyntaxHighlighter):
         for pattern, fmt in self.rules:
             for match in pattern.finditer(text):
                 self.setFormat(match.start(), match.end() - match.start(), fmt)
+
+
+class SQLEditor(QTextEdit):
+    """支援關鍵字、資料表名稱、欄位名稱（具 SQL 上下文語境判斷）自動補全的編輯器"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFont(QFont("Consolas", 11))
+        self.highlighter = SQLHighlighter(self.document())
+        self.setPlaceholderText(
+            "在此輸入 SQL（FROM/JOIN 提示表名，WHERE/SELECT/ORDER BY 提示欄位，Ctrl+Space 手動觸發，F5 執行）..."
+        )
+
+        self._tables: List[str] = []
+        self._columns_map: Dict[str, List[str]] = {}
+        self._table_loader_cb = None
+
+        self.completer_model = QStringListModel(self)
+        self.completer = QCompleter(self.completer_model, self)
+        self.completer.setWidget(self)
+        self.completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        self.completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self.completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        self.completer.activated.connect(self._insert_completion)
+        self._rebuild_model(SQL_KEYWORDS)
+
+    def set_schema_context(self, tables: List[str], columns_map: Dict[str, List[str]], loader_cb=None):
+        self._tables = list(tables)
+        self._columns_map = dict(columns_map)
+        self._table_loader_cb = loader_cb
+
+    def _rebuild_model(self, items: List[str]):
+        seen = set()
+        unique_items = []
+        for x in items:
+            if x and x not in seen:
+                seen.add(x)
+                unique_items.append(x)
+        self.completer_model.setStringList(unique_items)
+
+    def _insert_completion(self, completion: str):
+        if self.completer.widget() is not self:
+            return
+        tc = self.textCursor()
+        prefix = self._text_under_cursor()
+        if prefix and prefix != ".":
+            tc.movePosition(QTextCursor.MoveOperation.Left, QTextCursor.MoveMode.KeepAnchor, len(prefix))
+        tc.insertText(completion)
+        self.setTextCursor(tc)
+
+    def _text_under_cursor(self) -> str:
+        tc = self.textCursor()
+        tc.select(QTextCursor.SelectionType.WordUnderCursor)
+        return tc.selectedText()
+
+    def _dot_prefix_table(self) -> Optional[str]:
+        """檢查游標前是否剛輸入 `table_name.` 或 `table_name.col_prefix`"""
+        tc = self.textCursor()
+        pos = tc.positionInBlock()
+        block_text = tc.block().text()[:pos]
+        m = re.search(r"`?([A-Za-z0-9_]+)`?\.[A-Za-z0-9_]*$", block_text)
+        return m.group(1) if m else None
+
+    def _extract_tables_and_aliases(self, full_sql: str) -> Tuple[List[str], Dict[str, str]]:
+        """從當前 SQL 文字中解析 FROM / JOIN 後的表名與別名"""
+        tables: List[str] = []
+        aliases: Dict[str, str] = {}
+        pattern = re.compile(
+            r"\b(?:FROM|JOIN|UPDATE|INTO)\s+(?:`?[A-Za-z0-9_]+`?\.)?`?([A-Za-z0-9_]+)`?(?:\s+(?:AS\s+)?`?([A-Za-z0-9_]+)`?)?",
+            re.IGNORECASE,
+        )
+        reserved = {
+            "WHERE", "SET", "VALUES", "SELECT", "ON", "INNER", "LEFT", "RIGHT",
+            "OUTER", "JOIN", "ORDER", "GROUP", "HAVING", "LIMIT", "UNION", "AND", "OR",
+        }
+        for m in pattern.finditer(full_sql):
+            tbl = m.group(1)
+            alias = m.group(2)
+            if tbl.upper() not in reserved:
+                if tbl not in tables:
+                    tables.append(tbl)
+                if alias and alias.upper() not in reserved:
+                    aliases[alias] = tbl
+        return tables, aliases
+
+    def _get_columns_for_tables(self, table_names: List[str]) -> List[str]:
+        cols: List[str] = []
+        for tbl in table_names:
+            tbl_cols = self._columns_map.get(tbl)
+            if tbl_cols is None and self._table_loader_cb:
+                tbl_cols = self._table_loader_cb(tbl)
+                if tbl_cols:
+                    self._columns_map[tbl] = tbl_cols
+            if tbl_cols:
+                cols.extend(tbl_cols)
+        return cols
+
+    def _get_context_candidates(self) -> List[str]:
+        """依據游標前方的 SQL 關鍵字語境，決定要提示表名、欄位名或關鍵字"""
+        tc = self.textCursor()
+        text_before = self.toPlainText()[: tc.position()]
+        full_sql = self.toPlainText()
+
+        stripped_before = re.sub(r"[A-Za-z0-9_`]+$", "", text_before).rstrip()
+
+        # 1. FROM / JOIN / INTO / UPDATE / TABLE / DESCRIBE / DESC 後面 → 只提示表名
+        if re.search(r"\b(FROM|JOIN|INTO|UPDATE|TABLE|DESCRIBE|DESC)\s*$", stripped_before, re.IGNORECASE):
+            return self._tables
+
+        # 2. 解析這條 SQL 裡使用到的表
+        used_tables, _ = self._extract_tables_and_aliases(full_sql)
+
+        # 3. WHERE / AND / OR / ON / SET / ORDER BY / GROUP BY / HAVING / SELECT 後面 → 優先提示該表欄位
+        if re.search(
+            r"\b(WHERE|AND|OR|ON|SET|SELECT|HAVING|BY|DISTINCT)\s*$",
+            stripped_before,
+            re.IGNORECASE,
+        ) or stripped_before.endswith(","):
+            if used_tables:
+                return self._get_columns_for_tables(used_tables) + SQL_KEYWORDS
+            all_cols: List[str] = []
+            for c_list in self._columns_map.values():
+                all_cols.extend(c_list)
+            return all_cols + SQL_KEYWORDS
+
+        # 4. 其他位置 → 提示關鍵字 + 表名
+        return SQL_KEYWORDS + self._tables
+
+    def _show_popup(self, prefix: str):
+        self.completer.setCompletionPrefix(prefix)
+        popup = self.completer.popup()
+        popup.setCurrentIndex(self.completer.completionModel().index(0, 0))
+        cr = self.cursorRect()
+        cr.setWidth(
+            popup.sizeHintForColumn(0)
+            + popup.verticalScrollBar().sizeHint().width()
+            + 20
+        )
+        self.completer.complete(cr)
+
+    def keyPressEvent(self, event):
+        if self.completer.popup().isVisible():
+            if event.key() in (
+                Qt.Key.Key_Enter,
+                Qt.Key.Key_Return,
+                Qt.Key.Key_Escape,
+                Qt.Key.Key_Tab,
+                Qt.Key.Key_Backtab,
+            ):
+                event.ignore()
+                return
+
+        is_shortcut = (
+            event.modifiers() == Qt.KeyboardModifier.ControlModifier
+            and event.key() == Qt.Key.Key_Space
+        )
+        if not is_shortcut:
+            super().keyPressEvent(event)
+
+        ctrl_or_shift = event.modifiers() & (
+            Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier
+        )
+        if not is_shortcut and (ctrl_or_shift and not event.text()):
+            return
+
+        # A. 若剛輸入 `表名.` 或 `別名.`，只提示該表的欄位
+        dot_name = self._dot_prefix_table()
+        if dot_name:
+            _, aliases = self._extract_tables_and_aliases(self.toPlainText())
+            real_table = aliases.get(dot_name, dot_name)
+            cols = self._get_columns_for_tables([real_table])
+            if cols:
+                self._rebuild_model(cols)
+                prefix = self._text_under_cursor()
+                if prefix == ".":
+                    prefix = ""
+                self._show_popup(prefix)
+                return
+
+        prefix = self._text_under_cursor()
+        candidates = self._get_context_candidates()
+        if not is_shortcut and len(prefix) < 2:
+            self.completer.popup().hide()
+            return
+
+        self._rebuild_model(candidates)
+        self._show_popup(prefix)
 
 
 class HistoryDialog(QDialog):
@@ -319,6 +518,7 @@ class QueryTab(QWidget):
         self._last_sql = ""
 
         self._init_ui(initial_sql)
+        self._sync_editor_schema()
 
     def _init_ui(self, initial_sql: str):
         layout = QVBoxLayout(self)
@@ -373,10 +573,7 @@ class QueryTab(QWidget):
 
         splitter = QSplitter(Qt.Orientation.Vertical)
 
-        self.sql_editor = QTextEdit()
-        self.sql_editor.setFont(QFont("Consolas", 11))
-        self.highlighter = SQLHighlighter(self.sql_editor.document())
-        self.sql_editor.setPlaceholderText("在此輸入 SQL，按 F5 或 Ctrl+Enter 執行，Ctrl+S 按庫儲存...")
+        self.sql_editor = SQLEditor(self)
         if initial_sql:
             self.sql_editor.setPlainText(initial_sql)
         splitter.addWidget(self.sql_editor)
@@ -446,6 +643,22 @@ class QueryTab(QWidget):
         save_action.triggered.connect(self.save_sql_to_db)
         self.addAction(save_action)
 
+    def _sync_editor_schema(self):
+        if not self.conn_config or not self.database:
+            self.sql_editor.set_schema_context([], {}, None)
+            return
+        conn_id = self.conn_config.get("id", "")
+        tables = self.main_window.get_cached_tables(self.conn_config, self.database)
+        cols_map = self.main_window.columns_cache.get((conn_id, self.database), {})
+        if self.bound_table and self.last_columns:
+            cols_map = dict(cols_map)
+            cols_map[self.bound_table] = self.last_columns
+
+        def _load_cols(tbl_name: str) -> List[str]:
+            return self.main_window.get_cached_columns(self.conn_config, self.database, tbl_name)
+
+        self.sql_editor.set_schema_context(tables, cols_map, _load_cols)
+
     def _get_checked_row_indices(self) -> List[int]:
         if not self._has_checkbox_col:
             return []
@@ -512,7 +725,6 @@ class QueryTab(QWidget):
                 conn.close()
 
     def _open_cell_detail_and_save(self, r_idx: int, data_col: int):
-        """開啟彈窗查看/編輯完整內容，點擊保存後直接更新資料庫與表格"""
         offset = 1 if self._has_checkbox_col else 0
         col_idx = data_col + offset
         item = self.table_widget.item(r_idx, col_idx)
@@ -533,13 +745,22 @@ class QueryTab(QWidget):
                     self.conn_config, self.database, self.bound_table,
                     pk_col, pk_val, col_name, new_val
                 )
-                # 更新記憶體中的列資料
                 row_list = list(self.last_rows[r_idx])
                 row_list[data_col] = new_val
                 self.last_rows[r_idx] = tuple(row_list)
 
-                # 更新表格顯示與 UserRole
-                self._render_cell(r_idx, data_col, new_val)
+                # 若此格先前曾在 pending_edits 中有未提交修改，清除它
+                self.pending_edits.pop((r_idx, data_col), None)
+                self.commit_btn.setText(f"✔ 提交修改 ({len(self.pending_edits)})")
+                self.commit_btn.setEnabled(len(self.pending_edits) > 0)
+
+                # 更新表格顯示與 UserRole（暫時關閉 itemChanged 觸發，避免誤加入 pending_edits 或清空資料）
+                self._is_populating = True
+                try:
+                    self._render_cell(r_idx, data_col, new_val)
+                finally:
+                    self._is_populating = False
+
                 self.status_label.setText(f"已成功保存「{col_name}」的修改至資料庫")
                 QMessageBox.information(self, "保存成功", f"已成功更新 `{self.bound_table}` 的「{col_name}」欄位！")
             except Exception as e:
@@ -750,9 +971,11 @@ class QueryTab(QWidget):
             self.conn_config = self.all_conns[idx]
             self.database = None
             self._load_db_combo()
+            self._sync_editor_schema()
 
     def _on_db_changed(self, db_name: str):
         self.database = db_name
+        self._sync_editor_schema()
 
     def save_sql_to_db(self):
         if not self.conn_config or not self.database:
@@ -832,6 +1055,7 @@ class QueryTab(QWidget):
             self.last_columns = result["columns"]
             self.last_rows = result["rows"]
             self._populate_table(self.last_columns, self.last_rows)
+            self._sync_editor_schema()
             self.export_btn.setEnabled(len(self.last_rows) > 0)
             self.status_label.setText(f"查詢完成，共 {len(self.last_rows)} 筆資料（耗時 {elapsed:.3f} 秒）")
         else:
@@ -849,47 +1073,50 @@ class QueryTab(QWidget):
         QMessageBox.critical(self, "SQL 執行錯誤", error_msg)
 
     def _render_cell(self, r_idx: int, c_idx: int, val):
-        """渲染單一儲存格：若長度超過 MAX_CELL_PREVIEW_LEN 才顯示 ... 按鈕"""
-        offset = 1 if self._has_checkbox_col else 0
-        col_idx = c_idx + offset
-        full_text = "NULL" if val is None else str(val)
-        single_line = full_text.replace("\r", " ").replace("\n", " ")
+        prev_state = self._is_populating
+        self._is_populating = True
+        try:
+            offset = 1 if self._has_checkbox_col else 0
+            col_idx = c_idx + offset
+            full_text = "NULL" if val is None else str(val)
+            single_line = full_text.replace("\r", " ").replace("\n", " ")
 
-        item = QTableWidgetItem()
-        item.setData(Qt.ItemDataRole.UserRole, full_text)
+            item = QTableWidgetItem()
+            item.setData(Qt.ItemDataRole.UserRole, full_text)
 
-        if len(single_line) > MAX_CELL_PREVIEW_LEN:
-            # 底層 item 設為唯讀，避免直接在截斷文字上雙擊修改把資料改壞
-            item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-            item.setText("")
-            self.table_widget.setItem(r_idx, col_idx, item)
+            if len(single_line) > MAX_CELL_PREVIEW_LEN:
+                item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                item.setText("")
+                self.table_widget.setItem(r_idx, col_idx, item)
 
-            container = QWidget()
-            h_layout = QHBoxLayout(container)
-            h_layout.setContentsMargins(4, 0, 2, 0)
-            h_layout.setSpacing(2)
+                container = QWidget()
+                h_layout = QHBoxLayout(container)
+                h_layout.setContentsMargins(4, 0, 2, 0)
+                h_layout.setSpacing(2)
 
-            lbl = QLabel(single_line[:MAX_CELL_PREVIEW_LEN])
-            lbl.setToolTip("點擊右側「...」按鈕查看與編輯完整內容")
-            btn = QPushButton("...")
-            btn.setFixedWidth(28)
-            btn.setFixedHeight(22)
-            btn.setToolTip("展開並編輯完整內容 (JSON 自動格式化)")
-            btn.setStyleSheet(
-                "QPushButton { background: #E1E4E8; border: 1px solid #C8CCD0; border-radius: 3px; font-weight: bold; }"
-                "QPushButton:hover { background: #D1D5DA; }"
-            )
-            btn.clicked.connect(lambda _, r=r_idx, c=c_idx: self._open_cell_detail_and_save(r, c))
+                lbl = QLabel(single_line[:MAX_CELL_PREVIEW_LEN])
+                lbl.setToolTip("點擊右側「...」按鈕查看與編輯完整內容")
+                btn = QPushButton("...")
+                btn.setFixedWidth(28)
+                btn.setFixedHeight(22)
+                btn.setToolTip("展開並編輯完整內容 (JSON 自動格式化)")
+                btn.setStyleSheet(
+                    "QPushButton { background: #E1E4E8; border: 1px solid #C8CCD0; border-radius: 3px; font-weight: bold; }"
+                    "QPushButton:hover { background: #D1D5DA; }"
+                )
+                btn.clicked.connect(lambda _, r=r_idx, c=c_idx: self._open_cell_detail_and_save(r, c))
 
-            h_layout.addWidget(lbl, 1)
-            h_layout.addWidget(btn, 0)
-            self.table_widget.setCellWidget(r_idx, col_idx, container)
-        else:
-            self.table_widget.removeCellWidget(r_idx, col_idx)
-            item.setText(single_line)
-            if val is None:
-                item.setForeground(Qt.GlobalColor.gray)
-            self.table_widget.setItem(r_idx, col_idx, item)
+                h_layout.addWidget(lbl, 1)
+                h_layout.addWidget(btn, 0)
+                self.table_widget.setCellWidget(r_idx, col_idx, container)
+            else:
+                self.table_widget.removeCellWidget(r_idx, col_idx)
+                item.setText(single_line)
+                if val is None:
+                    item.setForeground(Qt.GlobalColor.gray)
+                self.table_widget.setItem(r_idx, col_idx, item)
+        finally:
+            self._is_populating = prev_state
 
     def _populate_table(self, columns: List[str], rows: List[Tuple]):
         self._is_populating = True
@@ -955,6 +1182,8 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.config_manager = ConfigManager()
         self.db_cache: Dict[str, List[str]] = {}
+        self.tables_cache: Dict[Tuple[str, str], List[str]] = {}
+        self.columns_cache: Dict[Tuple[str, str], Dict[str, List[str]]] = {}
         self.dump_worker: Optional[DumpWorker] = None
         self.import_worker: Optional[ImportSQLWorker] = None
         self.setWindowTitle("PyMySQL Studio - 完整版")
@@ -963,6 +1192,27 @@ class MainWindow(QMainWindow):
         self._init_toolbar()
         self._init_ui()
         self.load_connections()
+
+    def get_cached_tables(self, config: Dict, db_name: str) -> List[str]:
+        key = (config.get("id", ""), db_name)
+        if key not in self.tables_cache:
+            try:
+                self.tables_cache[key] = DBManager.get_tables(config, db_name)
+            except Exception:
+                return []
+        return self.tables_cache[key]
+
+    def get_cached_columns(self, config: Dict, db_name: str, table_name: str) -> List[str]:
+        db_key = (config.get("id", ""), db_name)
+        if db_key not in self.columns_cache:
+            self.columns_cache[db_key] = {}
+        if table_name not in self.columns_cache[db_key]:
+            try:
+                _, rows = DBManager.get_table_structure(config, db_name, table_name)
+                self.columns_cache[db_key][table_name] = [r[0] for r in rows]
+            except Exception:
+                return []
+        return self.columns_cache[db_key][table_name]
 
     def _init_toolbar(self):
         toolbar = QToolBar("主工具列")
@@ -1039,6 +1289,8 @@ class MainWindow(QMainWindow):
 
     def refresh_all(self):
         self.db_cache.clear()
+        self.tables_cache.clear()
+        self.columns_cache.clear()
         self.load_connections()
 
     def load_connections(self):
@@ -1157,7 +1409,9 @@ class MainWindow(QMainWindow):
         tbl_folder.setData(0, Qt.ItemDataRole.UserRole, {
             "type": "table_folder", "config": config, "database": db_name
         })
-        for table_name in DBManager.get_tables(config, db_name):
+        tables = DBManager.get_tables(config, db_name)
+        self.tables_cache[(config.get("id", ""), db_name)] = tables
+        for table_name in tables:
             t_item = QTreeWidgetItem(tbl_folder, [table_name])
             t_item.setData(0, Qt.ItemDataRole.UserRole, {
                 "type": "table", "config": config, "database": db_name, "table": table_name
@@ -1408,6 +1662,13 @@ class MainWindow(QMainWindow):
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+    icon_path = resource_path("app_icon.ico")
+    if os.path.exists(icon_path):
+        app_icon = QIcon(icon_path)
+        app.setWindowIcon(app_icon)
+
     window = MainWindow()
+    if os.path.exists(icon_path):
+        window.setWindowIcon(QIcon(icon_path))
     window.show()
     sys.exit(app.exec())
